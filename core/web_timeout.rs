@@ -158,22 +158,20 @@ impl MutableSleep {
   }
 
   fn poll_ready(self: &Box<Self>, cx: &mut Context) -> Poll<()> {
+    // Registered whether or not it is ready: what a ready poll runs may queue
+    // the next timer, and nothing has to poll again before that one is due.
+    let external =
+      unsafe { self.external_waker.get().as_mut().unwrap_unchecked() };
+    match external {
+      Some(external) if external.will_wake(cx.waker()) => {}
+      Some(external) => external.clone_from(cx.waker()),
+      None => *external = Some(cx.waker().clone()),
+    }
+
     if self.ready.take() {
       Poll::Ready(())
     } else {
-      let external =
-        unsafe { self.external_waker.get().as_mut().unwrap_unchecked() };
-      if let Some(external) = external {
-        // Already have this waker
-        let waker = cx.waker();
-        if !external.will_wake(waker) {
-          external.clone_from(waker);
-        }
-        Poll::Pending
-      } else {
-        *external = Some(cx.waker().clone());
-        Poll::Pending
-      }
+      Poll::Pending
     }
   }
 
@@ -638,6 +636,38 @@ mod tests {
 
       let v = poll_all(&timers).await;
       assert_eq!(v.len(), 1);
+    });
+  }
+
+  /// A timer that is due before anybody polls, and one that what it runs
+  /// queues: the second has to wake the task though nothing polled in between.
+  #[test]
+  fn test_timer_queued_by_a_ready_poll() {
+    async_test(async {
+      let timers = WebTimers::<()>::default();
+      timers.queue_timer(1, ());
+      tokio::time::sleep(Duration::from_millis(20)).await;
+
+      let mut fired = 0;
+      let both = poll_fn(|cx| {
+        if timers.poll_timers(cx).is_ready() {
+          fired += 1;
+          if fired == 2 {
+            return Poll::Ready(());
+          }
+          timers.queue_timer(10, ());
+        }
+        Poll::Pending
+      });
+      // The timeout wakes the task as well, in the end.
+      let began = Instant::now();
+      tokio::time::timeout(Duration::from_secs(2), both)
+        .await
+        .expect("both timers to fire");
+      assert!(
+        began.elapsed() < Duration::from_secs(1),
+        "the second timer did not wake the task",
+      );
     });
   }
 
